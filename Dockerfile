@@ -1,13 +1,9 @@
-FROM centos:8
-RUN sed -i 's/mirrorlist/#mirrorlist/g' /etc/yum.repos.d/CentOS-Linux-*
-RUN sed -i 's|#baseurl=http://mirror.centos.org|baseurl=http://vault.centos.org|g' /etc/yum.repos.d/CentOS-Linux-*
-
-RUN yum update -y && yum install -y python3 python3-pip git wget gcc gcc-c++ make openssl-devel  
-
+FROM rockylinux:8
+RUN dnf install -y python39 python39-pip git wget gcc gcc-c++ make openssl-devel procps-ng && dnf clean all
 WORKDIR /workspace
-
-RUN wget https://github.com/Kitware/CMake/releases/download/v3.22.0/cmake-3.22.0.tar.gz
-RUN tar -xvzf cmake-3.22.0.tar.gz && cd cmake-3.22.0 && ./bootstrap && make -j && make install
-RUN pip3 install conan==1.57.0
-
-RUN echo "Welcome to NeuPIMs Simulator!"
+RUN ARCH=$(uname -m) && \
+    wget -q https://github.com/Kitware/CMake/releases/download/v3.22.0/cmake-3.22.0-linux-${ARCH}.tar.gz && \
+    tar -xzf cmake-3.22.0-linux-${ARCH}.tar.gz -C /opt && \
+    ln -s /opt/cmake-3.22.0-linux-${ARCH}/bin/* /usr/local/bin/ && \
+    rm cmake-3.22.0-linux-${ARCH}.tar.gz
+RUN pip3.9 install conan==1.57.0
