@@ -26,6 +26,11 @@ std::pair<uint32_t, uint32_t> get_qa_length() {
     return std::make_pair(row[0], row[answer_index]);
 }
 
+std::vector<uint32_t> get_row() {
+    ast(has_data());
+    return table[row_index++];
+}
+
 void parse(std::string path) {
     std::ifstream input_file(path);
     if (!input_file.is_open()) {

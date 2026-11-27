@@ -256,6 +256,15 @@ typedef struct {
     std::vector<Ptr<BTensor>> K_cache;
     std::vector<Ptr<BTensor>> V_cache;
 
+    // continuous-decode serving state and statistics (core cycles)
+    uint32_t context_len;          // current context: input_size + generated
+    cycle_type admit_cycle;        // KV cache allocated, request joins the active set
+    cycle_type first_token_cycle;  // end of the first decode step that served it
+    cycle_type last_token_cycle;   // end of the most recent step that served it
+    cycle_type max_token_gap;      // longest wait between consecutive tokens
+                                   // (the first gap is measured from arrival)
+    uint32_t steps_skipped;        // steps it was ready but not selected
+
 } InferRequest;
 
 void print_backtrace();

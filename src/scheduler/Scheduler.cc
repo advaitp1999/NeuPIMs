@@ -4,12 +4,30 @@
 
 #include "../tensor/NPUTensor.h"
 #include "../tensor/PIMTensor.h"
+#include "../allocator/AddressAllocator.h"
 
 Scheduler::Scheduler(SimulationConfig config, const cycle_type* core_cycle)
     : _config(config), _core_cycle(core_cycle), _cycles(0) {
-    _max_batch_size = 1024;   // 256;   // config.max_batch_size;
-    _max_active_reqs = 1024;  // 256;  // 70;
+    // Batch capacity and active-set limit come from the system config
+    // (configs/system_configs/*.json). Upstream hard-coded both to 1024.
+    _max_batch_size = config.max_batch_size;
+    _max_active_reqs = config.max_active_reqs;
     _active_reqs = 0;
+    spdlog::info("Scheduler: max_batch_size {}, max_active_reqs {}", _max_batch_size,
+                 _max_active_reqs);
+
+    _step = 0;
+    _step_start_cycle = 0;
+    _step_batch_size = 0;
+    _step_ctx_sum = 0;
+    _step_ctx_max = 0;
+    _step_ready = 0;
+    _steps_csv.open(config.log_dir + "/steps.csv");
+    _steps_csv << "step,start_cycle,end_cycle,cycles,batch_size,ctx_sum,ctx_max,ready_waiting,"
+                  "finished\n";
+    _requests_csv.open(config.log_dir + "/requests.csv");
+    _requests_csv << "id,channel,input_len,output_len,arrival_cycle,admit_cycle,"
+                     "first_token_cycle,completed_cycle,max_token_gap,steps_skipped\n";
     _next_ch = 0;
     _ch_load_balancing = config.ch_load_balancing;
 
@@ -167,40 +185,53 @@ int Scheduler::allocate_pim_tile(uint32_t seq_len) {
     return ch;
 }
 
+// Forms the batch S for one decode step (policy P0: FCFS continuous batching).
+//
+// Walks _request_queue in arrival order and takes the first _max_batch_size requests
+// that are either already active (KV cache resident) or can be admitted now
+// (active set below _max_active_reqs). Unfinished requests keep their place in the
+// queue, so they are served again in the next step; finished requests were removed
+// by cleanup_sub_batch(). The per-channel queues are rebuilt every step from S.
+//
+// Section 4.1 policies replace the selection rule in this function.
 void Scheduler::allocate_requests() {
-    uint32_t batch_size = 0;
+    for (int ch = 0; ch < _dram_channels; ch++) {
+        _active_request_queues[ch].clear();
+        _active_request_latency_queues[ch].clear();
+        _active_request_accum_latencys[ch] = 0;
+    }
 
-    // if (_ch_load_balancing) {
-    //     // sort request_queue by sequence length
-    //     // for channel load balancing algorithm
-    //     // greedy algorithm
-    //     std::sort(_request_queue.begin(), _request_queue.end(),
-    //               [this](const Ptr<InferRequest>& a, const Ptr<InferRequest>& b) {
-    //                   return compare_by_seqlen(a, b);
-    //               });
-    // }
+    uint32_t batch_size = 0;
+    uint64_t ctx_sum = 0;
+    uint32_t ctx_max = 0;
+    uint32_t not_selected = 0;
+
     for (auto it = _request_queue.begin(); it != _request_queue.end(); it++) {
-        if (batch_size == _max_batch_size) break;
         Ptr<InferRequest> request = *it;
         assert(request->output_size > request->generated);
 
+        if (batch_size == _max_batch_size) {
+            not_selected++;
+            request->steps_skipped++;
+            continue;
+        }
+
         if (!request->is_initiated) {
             int ch = request->channel;
-            assert(ch < _dram_channels);
-            spdlog::info("request#{} seq_len:{} channel:{}", request->id, request->input_size,
-                         request->channel);
-            // allocate_pim_tile(request->input_size);
+            assert(ch < (int)_dram_channels);
             if (ch == -1) continue;
 
-            uint32_t seq_len = request->input_size;
+            if (_active_reqs >= _max_active_reqs) {
+                not_selected++;
+                request->steps_skipped++;
+                continue;
+            }
+            _active_reqs++;
 
+            uint32_t seq_len = request->input_size;
             std::vector<uint32_t> dim_key{_nh, _dk, seq_len};
             std::vector<uint32_t> dim_value{_nh, seq_len, _dk};
 
-            if (_active_reqs >= _max_active_reqs) continue;
-            _active_reqs++;
-            // spdlog::info("Scheduler allocate request#{}(seq_len:{}) to channel {}<<",
-            //              request->id, seq_len, ch);
             auto k = std::make_shared<PIMTensor>(
                 name_gen(std::to_string(request->id), "KEY", std::to_string(0)), ch, dim_key,
                 PIMTensorKVType::KEY, true);
@@ -210,35 +241,30 @@ void Scheduler::allocate_requests() {
             request->K_cache.push_back(k);
             request->V_cache.push_back(v);
 
-            _active_request_queues[ch].push_back(request);
-            uint32_t mha_latency = estimate_mha_latency(request);
-            _active_request_latency_queues[ch].push_back(mha_latency);
-            // todo: when return req, decrease accum latency
-            _active_request_accum_latencys[ch] += mha_latency;
-
+            request->context_len = seq_len;
+            request->admit_cycle = *_core_cycle;
+            // Every request is past prefill: the first step it runs is a decode step.
             request->is_initiated = true;
         }
 
+        int ch = request->channel;
+        _active_request_queues[ch].push_back(request);
+        uint32_t mha_latency = estimate_mha_latency(request);
+        _active_request_latency_queues[ch].push_back(mha_latency);
+        _active_request_accum_latencys[ch] += mha_latency;
+
+        ctx_sum += request->context_len;
+        ctx_max = std::max(ctx_max, request->context_len);
         batch_size++;
     }
 
-    // >>> load balancing check
-    // spdlog::info("---------");
-    // int min_latency = 9000000;
-    // int max_latency = 0;
-    // for (int ch = 0; ch < _dram_channels; ch++) {
-    //     int channel_total_latency = _active_request_accum_latencys[ch];
-    //     spdlog::info("channel #{} remain_tiles: {}, total MHA latency: {}", ch,
-    //                  _available_tiles[ch], channel_total_latency);
-    //     min_latency = MIN(min_latency, channel_total_latency);
-    //     max_latency = MAX(max_latency, channel_total_latency);
-    // }
-    // spdlog::info("---------");
-    // spdlog::info("MIN: {}, MAX: {}, difference: {}", min_latency, max_latency,
-    //              max_latency - min_latency);
-    // <<<
-
-    // exit(-1);
+    _step_start_cycle = *_core_cycle;
+    _step_batch_size = batch_size;
+    _step_ctx_sum = ctx_sum;
+    _step_ctx_max = ctx_max;
+    _step_ready = not_selected;
+    spdlog::info("Step {}: batch_size {}, ctx_max {}, not selected {}", _step, batch_size,
+                 ctx_max, not_selected);
 }
 
 void Scheduler::make_program() {
@@ -267,7 +293,7 @@ void Scheduler::make_program() {
 int Scheduler::estimate_mha_latency(Ptr<InferRequest> request) {
     // calculate MHA latency with sequence length
     int latency = 0;
-    int seq_len = request->input_size;
+    int seq_len = request->context_len;
 
     // key * query
     int chunks = ceil((double)_effective_e / _dram_page_size);
@@ -391,6 +417,7 @@ void Scheduler::cycle() {
                 cleanup_sub_batch(_breq2);
                 _breq1.clear();
                 _breq2.clear();
+                finish_step();
                 return;
             } else {
                 std::string red = "\033[1;31m";
@@ -408,6 +435,7 @@ void Scheduler::cycle() {
                 cleanup_sub_batch(_breq2);
                 _breq1.clear();
                 _breq2.clear();
+                finish_step();
                 return;
             } else {
                 std::string red = "\033[1;31m";
@@ -558,16 +586,24 @@ bool Scheduler::empty2() { return _model_program2 == nullptr; }
 
 bool Scheduler::running() { return !_request_queue.empty() || !_completed_request_queue.empty(); }
 
+// Called at the end of a decode step for each sub-batch that ran in it.
 void Scheduler::cleanup_sub_batch(std::vector<Ptr<InferRequest>> sub_batch) {
     // < todos when the model program has finished >
     // - increment `generated` of InferRequest to 1 in batched request
     // - return completed request to client
+    cycle_type now = *_core_cycle;
     for (auto it = sub_batch.begin(); it != sub_batch.end(); it++) {
         Ptr<InferRequest> request = *it;
 
         // iteration done -> update request stat in batch
         request->is_initiated = true;
         request->generated++;
+
+        cycle_type prev = request->generated == 1 ? (cycle_type)request->arrival_cycle
+                                                  : request->last_token_cycle;
+        request->max_token_gap = std::max(request->max_token_gap, now - prev);
+        if (request->generated == 1) request->first_token_cycle = now;
+        request->last_token_cycle = now;
 
         // clear child operations of Key/Value tensor
         request->K_cache[0]->clear_child_nodes();
@@ -576,6 +612,9 @@ void Scheduler::cleanup_sub_batch(std::vector<Ptr<InferRequest>> sub_batch) {
         if (request->output_size == request->generated) {
             assert(request->is_initiated);
             // spdlog::info("Scheduler::return request_id: {}", request->id);
+            request->completed_cycle = now;
+            write_request_stat(request);
+            free_kv_cache(request);
             _completed_request_queue.push(request);
 
             // when completed, free KV cache
@@ -589,8 +628,50 @@ void Scheduler::cleanup_sub_batch(std::vector<Ptr<InferRequest>> sub_batch) {
                     itr++;
                 }
             }
+        } else {
+            // The token generated in this step joins the context: append its K/V
+            // (allocates a new PIM row when the current one is full).
+            request->K_cache[0]->add_token();
+            request->V_cache[0]->add_token();
+            request->context_len++;
         }
     }
+}
+
+// Returns the finished request's KV rows to the PIM allocator.
+void Scheduler::free_kv_cache(Ptr<InferRequest> request) {
+    auto alloc = KVCacheAlloc::GetInstance();
+    for (auto &cache : {request->K_cache, request->V_cache}) {
+        for (auto &tensor : cache) {
+            auto pim = std::dynamic_pointer_cast<PIMTensor>(tensor);
+            if (!pim) continue;  // NPU-only mode: KV is not in PIM rows
+            for (auto row : pim->get_rows()) alloc->free(pim->get_channel(), row);
+        }
+    }
+    request->K_cache.clear();
+    request->V_cache.clear();
+}
+
+void Scheduler::write_request_stat(Ptr<InferRequest> request) {
+    _requests_csv << request->id << "," << request->channel << "," << request->input_size << ","
+                  << request->output_size << "," << request->arrival_cycle << ","
+                  << request->admit_cycle << "," << request->first_token_cycle << ","
+                  << request->completed_cycle << "," << request->max_token_gap << ","
+                  << request->steps_skipped << std::endl;
+}
+
+// End of one decode step: record it and rewind the stage machine so that the next
+// cycle() forms a new batch from the requests that are still unfinished.
+void Scheduler::finish_step() {
+    cycle_type now = *_core_cycle;
+    uint32_t finished = _completed_request_queue.size();
+    _steps_csv << _step << "," << _step_start_cycle << "," << now << ","
+               << now - _step_start_cycle << "," << _step_batch_size << "," << _step_ctx_sum
+               << "," << _step_ctx_max << "," << _step_ready << "," << finished << std::endl;
+    spdlog::info("Step {} done: {} cycles, {} requests finished, {} remaining", _step,
+                 now - _step_start_cycle, finished, _request_queue.size());
+    _step++;
+    _stage = _init_stage;
 }
 
 void Scheduler::refresh_stage() {

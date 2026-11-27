@@ -118,6 +118,23 @@ class Scheduler {
 
     void cleanup_sub_batch(std::vector<Ptr<InferRequest>> sub_batch);
 
+    // ---- continuous decode serving (section 4.1) ----
+    // One decode step = stages A..Finish for the batch formed by allocate_requests().
+    // After the step, unfinished requests stay in _request_queue with their KV cache,
+    // finished ones are removed and their KV rows freed, and the next step starts.
+    void finish_step();
+    void free_kv_cache(Ptr<InferRequest> request);
+    void write_request_stat(Ptr<InferRequest> request);
+
+    uint64_t _step;                // index of the current decode step
+    cycle_type _step_start_cycle;  // core cycle when the current step's batch was formed
+    uint32_t _step_batch_size;
+    uint64_t _step_ctx_sum;
+    uint32_t _step_ctx_max;
+    uint32_t _step_ready;          // requests waiting in the queue when the batch was formed
+    std::ofstream _steps_csv;      // <log_dir>/steps.csv: one row per decode step
+    std::ofstream _requests_csv;   // <log_dir>/requests.csv: one row per finished request
+
     uint32_t _active_reqs;
 
     Stage _stage;

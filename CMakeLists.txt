@@ -14,14 +14,23 @@ list(APPEND CMAKE_MODULE_PATH ${PROJECT_SOURCE_DIR}/extern)
 set(CMAKE_CXX_STANDARD 17)
 set(ONNX_ML 1)
 set(JSON_BuildTests OFF CACHE INTERNAL "")
-set(EXECUTABLE_OUTPUT_PATH "${CMAKE_SOURCE_DIR}/build/bin")
-set(LIBRARY_OUTPUT_PATH "${CMAKE_SOURCE_DIR}/build/lib")
+set(EXECUTABLE_OUTPUT_PATH "${CMAKE_BINARY_DIR}/bin")
+set(LIBRARY_OUTPUT_PATH "${CMAKE_BINARY_DIR}/lib")
 add_definitions(-D_GLIBCXX_USE_CXX11_ABI=0)
 message("BINARY DIR ${CMAKE_BINARY_DIR}")
 
-# For debug
-set(CMAKE_BUILD_TYPE Debug)
-set(CMAKE_CXX_FLAGS "-g -O0 -Wall -Wextra --debug-cpp --trace -rdynamic")
+# NEUPIMS_FAST=ON builds an optimized simulator for long experiments
+# (e.g. mkdir build-fast && cd build-fast && cmake .. -DNEUPIMS_FAST=ON && make -j).
+# Simulated cycle counts are the same; only the wall-clock run time changes.
+option(NEUPIMS_FAST "Optimized build for experiment runs" OFF)
+if(NEUPIMS_FAST)
+  set(CMAKE_BUILD_TYPE Release)
+  set(CMAKE_CXX_FLAGS "-O2 -g0 -rdynamic")
+else()
+  # For debug
+  set(CMAKE_BUILD_TYPE Debug)
+  set(CMAKE_CXX_FLAGS "-g -O0 -Wall -Wextra --debug-cpp --trace -rdynamic")
+endif()
 
 # Build source
 add_subdirectory("${PROJECT_SOURCE_DIR}/src")

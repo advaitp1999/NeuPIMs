@@ -49,18 +49,21 @@ void Client::cycle() {
         // TODO: from benchmark dataset
         // uint32_t input_size = rand_input_size();  // 10;
         // uint32_t output_size = rand_output_size();  // 2;
-        std::pair<uint32_t, uint32_t> input_output_size;
+        // Trace columns: seq_len, ch_idx[, output_len]. Without output_len every
+        // request generates one token (the original single-step behaviour).
+        std::vector<uint32_t> row;
         if (RequestGenerator::has_data()) {
-            input_output_size = RequestGenerator::get_qa_length();
+            row = RequestGenerator::get_row();
         } else {
             spdlog::info("RequestGenerator has no data!");
             _touch = true;
             break;
             // exit(-1);
         }
-        uint32_t input_size = input_output_size.first;
-        uint32_t output_size = 1;  // input_output_size.second;  // 1;
-        uint32_t channel = input_output_size.second;
+        uint32_t input_size = row[0];
+        uint32_t channel = row[1];
+        uint32_t output_size = row.size() > 2 ? row[2] : 1;
+        assert(output_size >= 1);
         std::shared_ptr<InferRequest> request =
             std::make_shared<InferRequest>(InferRequest{.id = rid,
                                                         .arrival_cycle = _cycles,

@@ -14,4 +14,4 @@ dramsim3epoch.json
 /experiment_logs
 
 log.sh
-perf.*
+perf.*/build-fast
